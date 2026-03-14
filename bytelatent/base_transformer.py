@@ -62,6 +62,7 @@ class BaseTransformerArgs(BaseModel):
     init_std_factor: InitStdFactor = InitStdFactor.DISABLED
 
     max_seqlen: int = 1024
+    tisasrec_time_span: int | None = None
 
     attn_impl: str | None = "sdpa"
     attn_bias_type: str | None = None
@@ -170,6 +171,44 @@ def apply_rotary_emb(
 
 def causal_mask(b, h, q_idx, kv_idx):
     return q_idx >= kv_idx
+
+
+def compute_tisasrec_time_matrix(
+    timestamps: torch.Tensor, time_span: int
+) -> torch.Tensor:
+    """
+    Compute TiSASRec-style relative time buckets from per-token timestamps.
+
+    TiSASRec normalizes pairwise time differences by the minimum positive adjacent
+    interval in each sequence, rounds the result, and clips to `time_span`.
+    """
+    if timestamps.ndim != 2:
+        raise ValueError(
+            f"Expected timestamps to have shape [batch, seqlen], got {timestamps.shape}"
+        )
+    if time_span < 0:
+        raise ValueError(f"time_span must be non-negative, got {time_span}")
+
+    timestamps = timestamps.to(torch.float32)
+    if timestamps.shape[1] <= 1:
+        return torch.zeros_like(timestamps, dtype=torch.long).unsqueeze(-1)
+
+    adjacent_diffs = (timestamps[:, 1:] - timestamps[:, :-1]).abs()
+    positive_diffs = adjacent_diffs > 0
+    inf = torch.full_like(adjacent_diffs, torch.inf)
+    min_positive_diff = (
+        torch.where(positive_diffs, adjacent_diffs, inf).min(dim=-1).values
+    )
+    min_positive_diff = torch.where(
+        torch.isfinite(min_positive_diff),
+        min_positive_diff,
+        torch.ones_like(min_positive_diff),
+    ).clamp_min(1.0)
+
+    pairwise_diffs = (
+        timestamps.unsqueeze(2) - timestamps.unsqueeze(1)
+    ).abs() / min_positive_diff[:, None, None]
+    return pairwise_diffs.round().clamp_(max=time_span).to(torch.long)
 
 
 def lengths_to_start_ids(lengths):
@@ -325,6 +364,7 @@ class Attention(nn.Module):
         n_heads: int,
         n_kv_heads: int,
         rope_theta: float,
+        tisasrec_time_span: int | None = None,
     ):
         super().__init__()
 
@@ -335,6 +375,7 @@ class Attention(nn.Module):
         self.n_heads = n_heads
         self.n_kv_heads = n_kv_heads
         self.heads_per_group = self.n_heads // self.n_kv_heads
+        self.tisasrec_time_span = tisasrec_time_span
 
         self.wq = nn.Linear(
             dim,
@@ -357,6 +398,11 @@ class Attention(nn.Module):
             dim,
             bias=False,
         )
+        self.time_key_embeddings = None
+        self.time_value_embeddings = None
+        if tisasrec_time_span is not None:
+            self.time_key_embeddings = nn.Embedding(tisasrec_time_span + 1, head_dim)
+            self.time_value_embeddings = nn.Embedding(tisasrec_time_span + 1, head_dim)
 
     def forward(
         self,
@@ -365,6 +411,7 @@ class Attention(nn.Module):
         tok_idx: Optional[torch.Tensor] = None,
         mask: Optional[Union[BlockMask, AttentionBias, str]] = None,
         attn_impl: str = "sdpa",
+        time_relations: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         # B S D
         bsz, seq_len, dim = x.shape
@@ -388,7 +435,10 @@ class Attention(nn.Module):
         xk = repeat_kv(xk, self.heads_per_group, dim=2)
         xv = repeat_kv(xv, self.heads_per_group, dim=2)
 
-        if attn_impl == "flex_attention":
+        if time_relations is not None:
+            output = self._compute_tisasrec_attention(xq, xk, xv, mask, time_relations)
+
+        elif attn_impl == "flex_attention":
             assert mask is None or isinstance(mask, BlockMask)
             xq, xk, xv = map(lambda e: e.transpose(1, 2), (xq, xk, xv))
             output = flex_attention_comp(xq, xk, xv, block_mask=mask)
@@ -424,6 +474,57 @@ class Attention(nn.Module):
 
         return output
 
+    def _compute_tisasrec_attention(
+        self,
+        xq: torch.Tensor,
+        xk: torch.Tensor,
+        xv: torch.Tensor,
+        mask: Optional[Union[BlockMask, AttentionBias, str, torch.Tensor]],
+        time_relations: torch.Tensor,
+    ) -> torch.Tensor:
+        if self.time_key_embeddings is None or self.time_value_embeddings is None:
+            raise ValueError(
+                "Received time_relations but TiSASRec time embeddings are not enabled."
+            )
+        if isinstance(mask, (BlockMask, AttentionBias)):
+            raise NotImplementedError(
+                "TiSASRec time attention currently supports causal string masks or tensor masks."
+            )
+
+        bsz, seq_len, _, _ = xq.shape
+        xq, xk, xv = map(lambda e: e.transpose(1, 2), (xq, xk, xv))
+
+        attn_scores = torch.matmul(xq, xk.transpose(-2, -1))
+        time_key = self.time_key_embeddings(time_relations).to(xq.dtype)
+        attn_scores = attn_scores + torch.einsum("bhid,bijd->bhij", xq, time_key)
+        attn_scores = attn_scores * (self.head_dim**-0.5)
+
+        if mask is None or (isinstance(mask, str) and mask == "causal"):
+            causal = torch.ones(
+                seq_len, seq_len, device=xq.device, dtype=torch.bool
+            ).tril()
+            attn_scores = attn_scores.masked_fill(
+                ~causal.view(1, 1, seq_len, seq_len), float("-inf")
+            )
+        elif isinstance(mask, torch.Tensor):
+            if mask.dtype == torch.bool:
+                expanded_mask = mask
+                while expanded_mask.ndim < attn_scores.ndim:
+                    expanded_mask = expanded_mask.unsqueeze(0)
+                attn_scores = attn_scores.masked_fill(~expanded_mask, float("-inf"))
+            else:
+                attn_scores = attn_scores + mask.to(attn_scores.dtype)
+        else:
+            raise NotImplementedError(
+                f"Unsupported mask type for TiSASRec time attention: {type(mask)}"
+            )
+
+        attn_probs = torch.softmax(attn_scores.float(), dim=-1).to(xq.dtype)
+        output = torch.matmul(attn_probs, xv)
+        time_value = self.time_value_embeddings(time_relations).to(xq.dtype)
+        output = output + torch.einsum("bhij,bijd->bhid", attn_probs, time_value)
+        return output.transpose(1, 2).contiguous()
+
     def reset_parameters(self, init_std=None, factor=1.0):
         init_std = init_std or (self.dim ** (-0.5)) / factor
 
@@ -443,6 +544,21 @@ class Attention(nn.Module):
             a=-3 * init_std,
             b=3 * init_std,
         )
+        if self.time_key_embeddings is not None and self.time_value_embeddings is not None:
+            nn.init.trunc_normal_(
+                self.time_key_embeddings.weight,
+                mean=0.0,
+                std=init_std,
+                a=-3 * init_std,
+                b=3 * init_std,
+            )
+            nn.init.trunc_normal_(
+                self.time_value_embeddings.weight,
+                mean=0.0,
+                std=init_std,
+                a=-3 * init_std,
+                b=3 * init_std,
+            )
 
 
 class FeedForward(nn.Module):
@@ -535,6 +651,7 @@ class TransformerBlock(nn.Module):
             n_heads=self.n_heads,
             n_kv_heads=self.n_kv_heads,
             rope_theta=args.rope_theta,
+            tisasrec_time_span=args.tisasrec_time_span,
         )
         self.feed_forward = FeedForward(
             dim=args.dim,
@@ -552,6 +669,7 @@ class TransformerBlock(nn.Module):
         tok_idx: Optional[torch.Tensor] = None,
         mask: Optional[Union[BlockMask, AttentionBias, str]] = None,
         attn_impl: str = "sdpa",
+        time_relations: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         attn_out = self.attention(
             self.attention_norm(x),
@@ -559,6 +677,7 @@ class TransformerBlock(nn.Module):
             tok_idx=tok_idx,
             mask=mask,
             attn_impl=attn_impl,
+            time_relations=time_relations,
         )
         h = x + attn_out
         h_norm = self.ffn_norm(h)
@@ -609,12 +728,29 @@ class BaseTransformer(nn.Module, SequenceModelWithOutput):
         tok_idx: Optional[torch.Tensor] = None,
         mask: Optional[Union[BlockMask, AttentionBias, str]] = None,
         attn_impl: str = "sdpa",
+        timestamps: Optional[torch.Tensor] = None,
     ):
 
         freq_cis = self.rope_embeddings(seqlen=self.max_seqlen, tok_idx=tok_idx)
+        time_relations = None
+        if (
+            timestamps is not None
+            and len(self.layers) > 0
+            and self.layers[0].attention.tisasrec_time_span is not None
+        ):
+            time_relations = compute_tisasrec_time_matrix(
+                timestamps, self.layers[0].attention.tisasrec_time_span
+            )
 
         for i, layer in enumerate(self.layers):
-            h = layer(h, freq_cis, tok_idx=tok_idx, mask=mask, attn_impl=attn_impl)
+            h = layer(
+                h,
+                freq_cis,
+                tok_idx=tok_idx,
+                mask=mask,
+                attn_impl=attn_impl,
+                time_relations=time_relations,
+            )
         return h
 
     def init_weights(self):

@@ -109,6 +109,7 @@ class LMTransformer(
         tok_idx: Optional[torch.Tensor] = None,
         mask: Optional[Union[BlockMask, AttentionBias, torch.Tensor, str]] = None,
         attn_impl: str | None = None,
+        timestamps: Optional[torch.Tensor] = None,
     ):
         if attn_impl is None:
             attn_impl = self.attn_impl
@@ -128,7 +129,13 @@ class LMTransformer(
                 eos_id=self.eos_id,
             )
         )
-        h = super().forward(h, tok_idx=tok_idx, mask=mask, attn_impl=attn_impl)
+        h = super().forward(
+            h,
+            tok_idx=tok_idx,
+            mask=mask,
+            attn_impl=attn_impl,
+            timestamps=timestamps,
+        )
 
         logits = self.output(self.norm(h))
         if target is not None:
